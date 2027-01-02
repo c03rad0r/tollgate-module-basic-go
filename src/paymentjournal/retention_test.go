@@ -1,8 +1,10 @@
 package paymentjournal
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -72,60 +74,128 @@ func fillSettleable(t *testing.T, s *Store, n int, prefix string) []string {
 	return ids
 }
 
-// THE WHOLE POINT: pruning finished records gives the journal its lifetime back.
-//
-// Before this, a caller that journalled one record per unit of business stopped being able to
-// record anything after maxRecords units — permanently, with no adversary involved. This test
-// does the smallest thing that proves the fix: fill to the cap, prove the refusal, retire the
-// records, prune, and prove a NEW record is accepted. That last step is the one that failed
-// before.
-func TestPruneFreesCapacityForNewWork(t *testing.T) {
+// seedCapacitySnapshot avoids quadratic full-snapshot mutations during fixture
+// setup only. Every record is cloned from a real API exemplar, then the bulk
+// snapshot takes the real persistence and recovery validation paths. Admission,
+// transitions and pruning under test below never use this shortcut.
+func seedCapacitySnapshot(t *testing.T, state State) (*Store, []string) {
+	t.Helper()
 	s := openJournal(t)
-	ids := fill(t, s, maxRecords, "sale")
-
-	// At the cap: refused, as it always was.
-	if _, err := s.Prepare(Operation{
-		ID: "blocked", WalletID: "w", Direction: Incoming,
-		AmountMSat: 1000, Recipient: "r", Request: []byte("x"),
-	}, Budget{}); err == nil {
-		t.Fatal("journal accepted a record at its cap — the bound does not bind, so this test proves nothing")
-	}
-
-	// Retire every record to a terminal state, as a real caller eventually does.
-	for _, id := range ids {
-		op, err := s.Get(id)
-		if err != nil {
-			t.Fatalf("get %s: %v", id, err)
-		}
-		if _, err := s.Advance(id, op.Version, Failed, 0); err != nil {
-			t.Fatalf("retire %s: %v", id, err)
-		}
-	}
-
-	// Nothing frees until the retention policy runs: retiring alone was never enough, which is
-	// the "settlement frees nothing" finding this store earned.
-	if _, err := s.Prepare(Operation{
-		ID: "still-blocked", WalletID: "w", Direction: Incoming,
-		AmountMSat: 1000, Recipient: "r", Request: []byte("x"),
-	}, Budget{}); err == nil {
-		t.Fatal("a terminal state freed a slot by itself; if that is now true, this test is stale and the ADR is wrong")
-	}
-
-	dropped, err := s.Prune(Retention{KeepFor: time.Hour}, time.Now().Add(2*time.Hour))
+	ids := fill(t, s, 1, "sale")
+	exemplar, err := s.Get(ids[0])
 	if err != nil {
-		t.Fatalf("prune: %v", err)
+		t.Fatalf("get exemplar: %v", err)
 	}
-	if dropped != maxRecords {
-		t.Fatalf("pruned %d records, want %d", dropped, maxRecords)
+	if state == Failed {
+		exemplar, err = s.Advance(exemplar.ID, exemplar.Version, Failed, 0)
+		if err != nil {
+			t.Fatalf("fail exemplar: %v", err)
+		}
+	} else if state != Prepared {
+		t.Fatalf("unsupported fixture state: %s", state)
 	}
+	d := snapshot{Format: s.data.Format, Operations: make(map[string]Operation, maxRecords)}
+	ids = make([]string, maxRecords)
+	for i := range ids {
+		op := clone(exemplar)
+		op.ID = fmt.Sprintf("sale-%05d", i)
+		ids[i] = op.ID
+		d.Operations[op.ID] = op
+	}
+	// No goroutines share this test-only store.
+	if err := s.persist(d, false); err != nil {
+		t.Fatalf("persist capacity fixture: %v", err)
+	}
+	return reopenRetentionJournal(t, s), ids
+}
 
-	// The point of the whole exercise.
-	if _, err := s.Prepare(Operation{
-		ID: "after-prune", WalletID: "w", Direction: Incoming,
-		AmountMSat: 1000, Recipient: "r", Request: []byte("x"),
-	}, Budget{}); err != nil {
-		t.Fatalf("journal still refuses new work after pruning terminal records: %v", err)
+func reopenRetentionJournal(t *testing.T, s *Store) *Store {
+	t.Helper()
+	dir := s.dir
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
 	}
+	re, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = re.Close() })
+	return re
+}
+
+func assertRetentionCapacity(t *testing.T, s *Store, wantUsed, wantLimit int) {
+	t.Helper()
+	used, limit, err := s.Capacity()
+	if err != nil || used != wantUsed || limit != wantLimit {
+		t.Fatalf("Capacity = (%d, %d, %v), want (%d, %d, nil)", used, limit, err, wantUsed, wantLimit)
+	}
+}
+
+// A full default-capacity journal must refuse admission until pruning actually
+// frees a slot, not merely until one record becomes terminal.
+func TestPruneFreesCapacityForNewWork(t *testing.T) {
+	t.Run("one failed record among prepared survivors", func(t *testing.T) {
+		s, ids := seedCapacitySnapshot(t, Prepared)
+		assertRetentionCapacity(t, s, maxRecords, maxRecords)
+		newWork := Operation{
+			ID: "after-prune", WalletID: "w", Direction: Incoming,
+			AmountMSat: 1000, Recipient: "r", Request: []byte("x"),
+		}
+		if _, err := s.Prepare(newWork, Budget{}); !errors.Is(err, ErrRefused) {
+			t.Fatalf("Prepare at cap = %v, want ErrRefused", err)
+		}
+		if _, err := s.Advance(ids[0], 1, Failed, 0); err != nil {
+			t.Fatalf("retire: %v", err)
+		}
+		if _, err := s.Prepare(newWork, Budget{}); !errors.Is(err, ErrRefused) {
+			t.Fatalf("Prepare after retirement alone = %v, want ErrRefused", err)
+		}
+		survivors := make(map[string]Operation, len(ids)-1)
+		for _, id := range ids[1:] {
+			op, err := s.Get(id)
+			if err != nil {
+				t.Fatalf("get survivor %s: %v", id, err)
+			}
+			survivors[id] = op
+		}
+		dropped, err := s.Prune(Retention{KeepFor: time.Hour}, time.Now().Add(2*time.Hour))
+		if err != nil || dropped != 1 {
+			t.Fatalf("Prune = (%d, %v), want (1, nil)", dropped, err)
+		}
+		s = reopenRetentionJournal(t, s)
+		assertRetentionCapacity(t, s, maxRecords-1, maxRecords)
+		if _, err := s.Get(ids[0]); !errors.Is(err, ErrRefused) {
+			t.Fatalf("pruned record after reopen = %v, want ErrRefused", err)
+		}
+		for id, want := range survivors {
+			got, err := s.Get(id)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("survivor %s changed after prune/reopen: got %+v, error %v; want %+v", id, got, err, want)
+			}
+		}
+		if _, err := s.Prepare(newWork, Budget{}); err != nil {
+			t.Fatalf("new work after prune: %v", err)
+		}
+		assertRetentionCapacity(t, s, maxRecords, maxRecords)
+	})
+
+	t.Run("all failed records", func(t *testing.T) {
+		s, ids := seedCapacitySnapshot(t, Failed)
+		assertRetentionCapacity(t, s, maxRecords, maxRecords)
+		dropped, err := s.Prune(Retention{KeepFor: time.Hour}, time.Now().Add(2*time.Hour))
+		if err != nil || dropped != maxRecords {
+			t.Fatalf("Prune = (%d, %v), want (%d, nil)", dropped, err, maxRecords)
+		}
+		s = reopenRetentionJournal(t, s)
+		assertRetentionCapacity(t, s, 0, maxRecords)
+		for _, id := range ids {
+			if _, err := s.Get(id); !errors.Is(err, ErrRefused) {
+				t.Fatalf("pruned record %s after reopen = %v, want ErrRefused", id, err)
+			}
+		}
+		fill(t, s, 1, "after-all-pruned")
+		assertRetentionCapacity(t, s, 1, maxRecords)
+	})
 }
 
 // AN IN-FLIGHT RECORD MUST NEVER BE RECLAIMED. Age is not progress.
@@ -300,31 +370,38 @@ func TestPruneDefaultPolicySparesSettledRecords(t *testing.T) {
 // caller actually recovers a full journal without opting into forgetting settled sales.
 func TestPruneDefaultPolicyStillFreesCapacity(t *testing.T) {
 	s := openJournal(t)
-	ids := fill(t, s, maxRecords, "sale")
-
+	const capacity = 3
+	if err := s.SetRetention(Retention{MaxRecords: capacity}); err != nil {
+		t.Fatalf("SetRetention: %v", err)
+	}
+	ids := fill(t, s, capacity, "sale")
+	assertRetentionCapacity(t, s, capacity, capacity)
+	newWork := Operation{
+		ID: "after-default-prune", WalletID: "w", Direction: Incoming,
+		AmountMSat: 1000, Recipient: "r", Request: []byte("x"),
+	}
+	if _, err := s.Prepare(newWork, Budget{}); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Prepare at configured cap = %v, want ErrRefused", err)
+	}
 	for _, id := range ids {
-		op, err := s.Get(id)
-		if err != nil {
-			t.Fatalf("get %s: %v", id, err)
-		}
-		if _, err := s.Advance(id, op.Version, Failed, 0); err != nil {
+		if _, err := s.Advance(id, 1, Failed, 0); err != nil {
 			t.Fatalf("retire %s: %v", id, err)
 		}
 	}
+	if _, err := s.Prepare(newWork, Budget{}); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Prepare after retirement alone = %v, want ErrRefused", err)
+	}
 
+	// PruneSettled is deliberately unset: failed work alone frees capacity.
 	dropped, err := s.Prune(Retention{KeepFor: time.Hour}, time.Now().Add(2*time.Hour))
-	if err != nil {
-		t.Fatalf("prune: %v", err)
+	if err != nil || dropped != capacity {
+		t.Fatalf("Prune = (%d, %v), want (%d, nil)", dropped, err, capacity)
 	}
-	if dropped != maxRecords {
-		t.Fatalf("pruned %d failed records, want %d", dropped, maxRecords)
-	}
-	if _, err := s.Prepare(Operation{
-		ID: "after-default-prune", WalletID: "w", Direction: Incoming,
-		AmountMSat: 1000, Recipient: "r", Request: []byte("x"),
-	}, Budget{}); err != nil {
+	assertRetentionCapacity(t, s, 0, capacity)
+	if _, err := s.Prepare(newWork, Budget{}); err != nil {
 		t.Fatalf("journal still refuses new work after pruning failed records: %v", err)
 	}
+	assertRetentionCapacity(t, s, 1, capacity)
 }
 
 // A PRUNE MUST RECLAIM WHAT IT CAN, NOT REFUSE BECAUSE OF ONE BUSY RECORD.
